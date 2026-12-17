@@ -321,63 +321,65 @@ def strfdelta(tdelta, fmt='{D:02}d {H:02}h {M:02}m {S:02}s'):
     return f.format(fmt, **values)
 
 
-def concat_wavs_with_ffmpeg(chapter_files, output_folder, filename):
+def write_wav_list(chapter_files, output_folder, filename):
+    """Write the list of chapter files read by ffmpeg's concat demuxer"""
     wav_list_txt = Path(output_folder) / filename.replace('.epub', '_wav_list.txt')
-    with open(wav_list_txt, 'w') as f:
+    with open(wav_list_txt, 'w', encoding='utf-8') as f:
         for wav_file in chapter_files:
-            f.write(f"file '{wav_file}'\n")
-    concat_file_path = Path(output_folder) / filename.replace('.epub', '.tmp.mp4')
-    subprocess.run([
-        'ffmpeg', '-y', '-f', 'concat', '-safe', '0', '-i', wav_list_txt,
-        # '-c', 'copy',
-        '-c:a',  'libfdk_aac',
-        '-b:a',  '192k',
-        concat_file_path])
-    Path(wav_list_txt).unlink()
-    return concat_file_path
+            # ffmpeg resolves relative paths against the list file, not the working directory, so use absolute ones.
+            # A single quote can't be escaped inside a quoted string, so close it, add an escaped quote and reopen it.
+            path = Path(wav_file).resolve().as_posix().replace("'", "'\\''")
+            f.write(f"file '{path}'\n")
+    return wav_list_txt
 
 
 def create_m4b(chapter_files, filename, cover_image, output_folder):
-    concat_file_path = concat_wavs_with_ffmpeg(chapter_files, output_folder, filename)
+    wav_list_txt = write_wav_list(chapter_files, output_folder, filename)
     final_filename = Path(output_folder) / filename.replace('.epub', '.m4b')
     chapters_txt_path = Path(output_folder) / "chapters.txt"
     print('Creating M4B file...')
 
+    cover_input_args = []
+    cover_output_args = []
     if cover_image:
         cover_file_path = Path(output_folder) / 'cover'
         with open(cover_file_path, 'wb') as f:
             f.write(cover_image)
-        cover_image_args = [
-            '-i', f'{cover_file_path}',
+        cover_input_args = ['-i', f'{cover_file_path}']
+        cover_output_args = [
             '-map', '2:v',  # Map cover image
-            '-disposition:v', 'attached_pic',  # Ensure cover is embedded
             '-c:v', 'copy',  # Keep cover unchanged
+            '-disposition:v', 'attached_pic',  # Ensure cover is embedded
         ]
-    else:
-        cover_image_args = []
 
     proc = subprocess.run([
         'ffmpeg',
         '-y',  # Overwrite output
-        
-        '-i', f'{concat_file_path}',  # Input audio
-        '-i', f'{chapters_txt_path}',  # Input chapters
-        *cover_image_args,  # Cover image (if provided)
 
-        '-map', '0:a',  # Map audio
-        '-c:a', 'aac',  # Convert to AAC
-        '-b:a', '64k',  # Reduce bitrate for smaller size
+        '-f', 'concat', '-safe', '0', '-i', f'{wav_list_txt}',  # Input 0: chapter audio
+        '-i', f'{chapters_txt_path}',  # Input 1: chapters and metadata
+        *cover_input_args,  # Input 2: cover image (if provided)
 
-        '-map_metadata', '1', # Map metadata
+        '-map', '0:a:0',  # Map audio
+        '-c:a', 'aac',  # Encode to AAC: most players can't play PCM in an M4B
+        '-b:a', '64k',  # Plenty for mono speech
+        *cover_output_args,
 
+        '-map_metadata', '1',  # Map metadata
+        '-map_chapters', '1',  # Map chapters
+
+        '-movflags', '+faststart',  # Put the index first, so playback can start before the whole file is read
         '-f', 'mp4',  # Output as M4B
         f'{final_filename}'  # Output file
     ])
 
-    Path(concat_file_path).unlink()
+    wav_list_txt.unlink()
     if proc.returncode == 0:
         print(f'{final_filename} created. Enjoy your audiobook.')
         print('Feel free to delete the intermediary .wav chapter files, the .m4b is all you need.')
+    else:
+        print('\033[91m' + f'ffmpeg failed to create {final_filename} (exit code {proc.returncode}). '
+              'Keep the .wav chapter files: running again will reuse them.' + '\033[0m')
 
 
 def probe_duration(file_name):
